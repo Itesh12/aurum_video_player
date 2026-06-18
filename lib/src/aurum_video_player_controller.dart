@@ -9,6 +9,11 @@ class AurumVideoPlayerController extends ChangeNotifier {
   final String? filePath;
   final AurumVideoType type;
 
+  // Video Analytics Metadata and Callbacks
+  final String? videoTitle;
+  final List<String>? keywords;
+  final void Function(Map<String, dynamic> eventBody)? onTrackEvent;
+
   // Under the hood controllers
   VideoPlayerController? videoPlayerController;
   YoutubePlayerController? youtubePlayerController;
@@ -20,7 +25,12 @@ class AurumVideoPlayerController extends ChangeNotifier {
   Timer? _controlsTimer;
   Timer? _liveCheckTimer;
 
-  // UI States
+  // Watch session duration metrics
+  final DateTime _playerInitTime = DateTime.now();
+  DateTime? _playStartDateTime;
+  double _accumulatedPlayTime = 0.0;
+
+  // Common UI States
   bool _isLoading = false;
   bool _isPlaying = false;
   bool _isMuted = false;
@@ -33,6 +43,10 @@ class AurumVideoPlayerController extends ChangeNotifier {
   double _volume = 1.0;
   double _playbackSpeed = 1.0;
   String? _currentVideoId;
+
+  // Event State Cache
+  bool? _lastTrackedPlaying;
+  bool _hasTrackedComplete = false;
 
   // Getters
   bool get isLoading => _isLoading;
@@ -52,6 +66,9 @@ class AurumVideoPlayerController extends ChangeNotifier {
     this.url,
     this.filePath,
     required this.type,
+    this.videoTitle,
+    this.keywords,
+    this.onTrackEvent,
   });
 
   void _setLoading(bool val) {
@@ -234,6 +251,11 @@ class AurumVideoPlayerController extends ChangeNotifier {
         _setErrorMessage('Playback error: ${value.error.name}');
         _setLoading(false);
       }
+
+      _handlePlaybackStateAndCompletion(
+        isPlayingValue: value.playerState == PlayerState.playing,
+        isEndedValue: value.playerState == PlayerState.ended,
+      );
     });
 
     _youtubeVideoStateSubscription = youtubePlayerController!.videoStateStream.listen((state) {
@@ -278,11 +300,19 @@ class AurumVideoPlayerController extends ChangeNotifier {
 
     videoPlayerController!.addListener(_onVideoPlayerUpdate);
 
-    _progressTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    _progressTimer = Timer.periodic(const Duration(milliseconds: 300), (_) {
       if (videoPlayerController == null) return;
       _setPosition(videoPlayerController!.value.position);
       _setDuration(videoPlayerController!.value.duration);
       _setPlaying(videoPlayerController!.value.isPlaying);
+
+      final isEnded = videoPlayerController!.value.position >= videoPlayerController!.value.duration &&
+          videoPlayerController!.value.duration > Duration.zero;
+
+      _handlePlaybackStateAndCompletion(
+        isPlayingValue: videoPlayerController!.value.isPlaying,
+        isEndedValue: isEnded,
+      );
     });
 
     await videoPlayerController!.play();
@@ -361,7 +391,15 @@ class AurumVideoPlayerController extends ChangeNotifier {
     resetControlsTimer();
   }
 
-  void seekTo(double seconds) {
+  void seekTo(double seconds, {bool isDoubleTap = false, String? doubleTapDirection}) {
+    final double fromSec = _position.inSeconds.toDouble();
+    final double toSec = seconds;
+    final String direction = isDoubleTap
+        ? (doubleTapDirection ?? (toSec >= fromSec ? "FORWARD" : "BACKWARD"))
+        : (toSec >= fromSec ? "SLIDER_SCRUB_FORWARD" : "SLIDER_SCRUB_BACKWARD");
+
+    _trackVideoEvent("SEEK", seekFrom: fromSec, seekTo: toSec, directionType: direction);
+
     if (type == AurumVideoType.youtube) {
       if (youtubePlayerController == null) return;
       youtubePlayerController!.seekTo(seconds: seconds, allowSeekAhead: true);
@@ -375,13 +413,13 @@ class AurumVideoPlayerController extends ChangeNotifier {
   void seekForward() {
     final target = _position + const Duration(seconds: 10);
     final clamped = target > _duration ? _duration : target;
-    seekTo(clamped.inSeconds.toDouble());
+    seekTo(clamped.inSeconds.toDouble(), isDoubleTap: true, doubleTapDirection: "FORWARD");
   }
 
   void seekBackward() {
     final target = _position - const Duration(seconds: 10);
     final clamped = target < Duration.zero ? Duration.zero : target;
-    seekTo(clamped.inSeconds.toDouble());
+    seekTo(clamped.inSeconds.toDouble(), isDoubleTap: true, doubleTapDirection: "BACKWARD");
   }
 
   void setVolume(double v) {
@@ -401,6 +439,9 @@ class AurumVideoPlayerController extends ChangeNotifier {
   }
 
   void setPlaybackSpeed(double rate) {
+    final double oldSpeed = _playbackSpeed;
+    final double newSpeed = rate;
+
     _setPlaybackSpeed(rate);
     if (type == AurumVideoType.youtube) {
       if (youtubePlayerController != null) {
@@ -412,6 +453,10 @@ class AurumVideoPlayerController extends ChangeNotifier {
       }
     }
     resetControlsTimer();
+
+    // Update accumulated watch time before recording speed change
+    _updateAccumulatedPlayTime(stillPlaying: _isPlaying);
+    _trackVideoEvent("SPEED_CHANGE", oldSpeed: oldSpeed, newSpeed: newSpeed);
   }
 
   void toggleMute() {
@@ -449,6 +494,108 @@ class AurumVideoPlayerController extends ChangeNotifier {
     _setFullScreen(val);
   }
 
+  // ─── Analytics Helpers ──────────────────────────────────────────────────────
+
+  void _updateAccumulatedPlayTime({required bool stillPlaying}) {
+    if (_playStartDateTime != null) {
+      final now = DateTime.now();
+      _accumulatedPlayTime += now.difference(_playStartDateTime!).inMilliseconds / 1000.0;
+      _playStartDateTime = stillPlaying ? now : null;
+    } else if (stillPlaying) {
+      _playStartDateTime = DateTime.now();
+    }
+  }
+
+  void _trackVideoEvent(
+    String eventType, {
+    double? seekFrom,
+    double? seekTo,
+    String? directionType,
+    double? oldSpeed,
+    double? newSpeed,
+  }) {
+    if (onTrackEvent == null) return;
+    try {
+      final double currentPos = _position.inSeconds.toDouble();
+
+      final Map<String, dynamic> body = {
+        "eventType": eventType,
+        "date": DateTime.now().toUtc().toIso8601String(),
+        "videoTitle": videoTitle ?? filePath?.split("/").last ?? "Video Playback",
+        "keywords": keywords ?? const <String>[],
+      };
+
+      if (url != null && url!.trim().isNotEmpty) {
+        body["videoLink"] = url!.trim();
+      }
+
+      if (eventType == "SEEK") {
+        body["eventData"] = {
+          "position": seekFrom ?? 0.0,
+          "directionType": directionType ?? "FORWARD",
+          "fromSecond": seekFrom ?? 0.0,
+          "toSecond": seekTo ?? 0.0,
+        };
+      } else if (eventType == "SPEED_CHANGE") {
+        final double viewDuration = DateTime.now().difference(_playerInitTime).inMilliseconds / 1000.0;
+        double timeSpent = _accumulatedPlayTime;
+        if (_playStartDateTime != null) {
+          timeSpent += DateTime.now().difference(_playStartDateTime!).inMilliseconds / 1000.0;
+        }
+
+        body["eventData"] = {
+          "oldSpeed": oldSpeed ?? 1.0,
+          "newSpeed": newSpeed ?? 1.0,
+          "contentTimeSpent": double.tryParse(timeSpent.toStringAsFixed(2)),
+          "contentViewDuration": double.tryParse(viewDuration.toStringAsFixed(2)),
+          "position": double.tryParse(currentPos.toStringAsFixed(2)),
+        };
+      }
+
+      onTrackEvent!(body);
+    } catch (e) {
+      debugPrint("VideoAnalyst: error in _trackVideoEvent: $e");
+    }
+  }
+
+  void _handlePlaybackStateAndCompletion({
+    required bool isPlayingValue,
+    required bool isEndedValue,
+  }) {
+    // 1. Play/Pause Tracking
+    if (_lastTrackedPlaying == null) {
+      _lastTrackedPlaying = isPlayingValue;
+      if (isPlayingValue) {
+        _playStartDateTime = DateTime.now();
+        _trackVideoEvent("PLAY");
+      }
+    } else if (_lastTrackedPlaying != isPlayingValue) {
+      _lastTrackedPlaying = isPlayingValue;
+      if (isPlayingValue) {
+        _playStartDateTime = DateTime.now();
+        _trackVideoEvent("PLAY");
+      } else {
+        _updateAccumulatedPlayTime(stillPlaying: false);
+        if (!isEndedValue) {
+          _trackVideoEvent("PAUSE");
+        }
+      }
+    }
+
+    // 2. Completion Tracking
+    if (isEndedValue) {
+      if (!_hasTrackedComplete) {
+        _hasTrackedComplete = true;
+        _updateAccumulatedPlayTime(stillPlaying: false);
+        _trackVideoEvent("ENDED");
+      }
+    } else {
+      if (_position < _duration - const Duration(seconds: 1)) {
+        _hasTrackedComplete = false;
+      }
+    }
+  }
+
   @override
   void dispose() {
     _controlsTimer?.cancel();
@@ -456,6 +603,8 @@ class AurumVideoPlayerController extends ChangeNotifier {
     _youtubeSubscription?.cancel();
     _youtubeVideoStateSubscription?.cancel();
     _progressTimer?.cancel();
+
+    _updateAccumulatedPlayTime(stillPlaying: false);
 
     if (videoPlayerController != null) {
       videoPlayerController!.removeListener(_onVideoPlayerUpdate);
